@@ -1,0 +1,97 @@
+name: Build Release APK
+
+on:
+  push:
+    branches: [dev, main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Prepare release keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          KS_PATH="$RUNNER_TEMP/release.jks"
+          KS_PASS="${KEYSTORE_PASSWORD:-android123}"
+          K_ALIAS="${KEY_ALIAS:-release}"
+          K_PASS="${KEY_PASSWORD:-$KS_PASS}"
+
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$KS_PATH"
+          else
+            keytool -genkeypair -v \
+              -keystore "$KS_PATH" \
+              -storetype PKCS12 \
+              -alias "$K_ALIAS" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass "$KS_PASS" \
+              -keypass "$K_PASS" \
+              -dname "CN=Launchpad Lite,O=Personal,C=VN"
+          fi
+
+          echo "KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
+          echo "KEYSTORE_PASSWORD=$KS_PASS" >> "$GITHUB_ENV"
+          echo "KEY_ALIAS=$K_ALIAS" >> "$GITHUB_ENV"
+          echo "KEY_PASSWORD=$K_PASS" >> "$GITHUB_ENV"
+
+      - name: Build release APK
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleRelease --no-daemon
+
+      - name: Verify APK and report size
+        run: |
+          APK_SRC="app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$APK_SRC" ]; then
+            echo "ERROR: $APK_SRC not found"
+            find app/build/outputs -type f || true
+            exit 1
+          fi
+          cp "$APK_SRC" launchpad-lite-release.apk
+          SIZE_BYTES=$(stat -c%s launchpad-lite-release.apk)
+          echo "APK_SIZE_BYTES=$SIZE_BYTES"
+          ls -lh launchpad-lite-release.apk
+
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --print-certs launchpad-lite-release.apk
+          else
+            echo "apksigner not found; skipping verify output"
+          fi
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: launchpad-lite-release
+          path: launchpad-lite-release.apk
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v2.0.0-r${{ github.run_number }}"
+          SIZE_HUMAN=$(ls -lh launchpad-lite-release.apk | awk '{print $5}')
+          SIZE_BYTES=$(stat -c%s launchpad-lite-release.apk)
+          gh release create "$TAG" launchpad-lite-release.apk \
+            --title "Launchpad Lite $TAG" \
+            --notes "Ultra-lightweight pure-Java app-search-only release APK. Size: ${SIZE_HUMAN} (${SIZE_BYTES} bytes)."
