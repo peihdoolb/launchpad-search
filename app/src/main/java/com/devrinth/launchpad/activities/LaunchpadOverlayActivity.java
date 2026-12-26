@@ -1,17 +1,19 @@
 package com.devrinth.launchpad.activities;
 
 import android.app.Activity;
+import android.content.ComponentName;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
+import android.content.pm.LauncherApps;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.os.Bundle;
+import android.os.Process;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.util.TypedValue;
-import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
@@ -23,6 +25,7 @@ import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.text.Normalizer;
 import java.util.List;
@@ -30,8 +33,10 @@ import java.util.List;
 public final class LaunchpadOverlayActivity extends Activity {
 
     private static final int MAX_RESULTS = 15;
+    private static final int ROW_ID_BASE = 0x1000;
     private static final int COLOR_BG_DARK = 0xFF111111;
     private static final int COLOR_BG_ALT = 0xFF181818;
+    private static final int COLOR_BG_PRESSED = 0xFF333333;
     private static final int COLOR_INPUT_BG = 0xFF1E1E1E;
     private static final int COLOR_TEXT = 0xFFFFFFFF;
     private static final int COLOR_HINT = 0xFF888888;
@@ -42,6 +47,7 @@ public final class LaunchpadOverlayActivity extends Activity {
     private String[] clss;
     private int appCount;
     private boolean ready;
+    private boolean launching;
     private volatile boolean destroyed;
 
     private EditText input;
@@ -62,8 +68,9 @@ public final class LaunchpadOverlayActivity extends Activity {
     private final View.OnClickListener rowClick = new View.OnClickListener() {
         @Override
         public void onClick(View v) {
-            int slot = v.getId();
+            int slot = v.getId() - ROW_ID_BASE;
             if (slot >= 0 && slot < visibleCount) {
+                v.setBackgroundColor(COLOR_BG_PRESSED);
                 launchApp(rowAppIdx[slot]);
             }
         }
@@ -77,14 +84,11 @@ public final class LaunchpadOverlayActivity extends Activity {
 
         Window w = getWindow();
         if (w != null) {
-            w.setGravity(Gravity.TOP | Gravity.FILL_HORIZONTAL);
-            w.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             w.setSoftInputMode(
                     WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE
                             | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
             );
         }
-        setFinishOnTouchOutside(true);
 
         float density = getResources().getDisplayMetrics().density;
         padH = (int) (14f * density);
@@ -93,7 +97,18 @@ public final class LaunchpadOverlayActivity extends Activity {
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(COLOR_BG_DARK);
+        root.setFitsSystemWindows(true);
+        root.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                closeNow();
+            }
+        });
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackgroundColor(COLOR_BG_DARK);
+        card.setClickable(true);
 
         input = new EditText(this);
         input.setSingleLine(true);
@@ -105,7 +120,7 @@ public final class LaunchpadOverlayActivity extends Activity {
         input.setPadding(padH, padV, padH, padV);
         input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         input.setImeOptions(EditorInfo.IME_ACTION_GO | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
-        root.addView(input, new LinearLayout.LayoutParams(
+        card.addView(input, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
         ));
@@ -127,12 +142,20 @@ public final class LaunchpadOverlayActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
         ));
-        root.addView(scroll, new LinearLayout.LayoutParams(
+        card.addView(scroll, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
         ));
 
-        setContentView(root);
+        root.addView(card, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+        ));
+
+        setContentView(root, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+        ));
 
         input.addTextChangedListener(new TextWatcher() {
             @Override
@@ -312,13 +335,12 @@ public final class LaunchpadOverlayActivity extends Activity {
             TextView tv = rows[i];
             if (tv == null) {
                 tv = new TextView(this);
-                tv.setId(i);
+                tv.setId(ROW_ID_BASE + i);
                 tv.setSingleLine(true);
                 tv.setEllipsize(TextUtils.TruncateAt.END);
                 tv.setTextColor(COLOR_TEXT);
                 tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
                 tv.setPadding(padH, padV, padH, padV);
-                tv.setBackgroundColor((i & 1) == 0 ? COLOR_BG_DARK : COLOR_BG_ALT);
                 tv.setOnClickListener(rowClick);
                 rows[i] = tv;
                 list.addView(tv, new LinearLayout.LayoutParams(
@@ -329,6 +351,7 @@ public final class LaunchpadOverlayActivity extends Activity {
             }
             int idx = mIdx[i];
             rowAppIdx[i] = idx;
+            tv.setBackgroundColor((i & 1) == 0 ? COLOR_BG_DARK : COLOR_BG_ALT);
             tv.setText(labels[idx]);
             if (tv.getVisibility() != View.VISIBLE) {
                 tv.setVisibility(View.VISIBLE);
@@ -520,34 +543,79 @@ public final class LaunchpadOverlayActivity extends Activity {
     }
 
     private void launchApp(int idx) {
+        if (launching || idx < 0 || idx >= appCount) {
+            return;
+        }
+        launching = true;
+
+        hideKeyboard();
+
         String pkg = pkgs[idx];
         String cls = clss[idx];
+        Throwable err = null;
+        boolean started = false;
+
         try {
-            Intent intent = new Intent(Intent.ACTION_MAIN);
-            intent.addCategory(Intent.CATEGORY_LAUNCHER);
-            intent.setClassName(pkg, cls);
+            Intent intent = getPackageManager().getLaunchIntentForPackage(pkg);
+            if (intent == null) {
+                intent = new Intent(Intent.ACTION_MAIN);
+                intent.addCategory(Intent.CATEGORY_LAUNCHER);
+                intent.setComponent(new ComponentName(pkg, cls));
+            } else if (cls != null && intent.getComponent() != null && !cls.equals(intent.getComponent().getClassName())) {
+                intent.setComponent(new ComponentName(pkg, cls));
+            }
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
             startActivity(intent);
-        } catch (Throwable ignored) {
-            Intent fallback = getPackageManager().getLaunchIntentForPackage(pkg);
-            if (fallback != null) {
-                fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
-                try {
-                    startActivity(fallback);
-                } catch (Throwable ignored2) {
+            started = true;
+        } catch (Throwable t) {
+            err = t;
+        }
+
+        if (!started) {
+            try {
+                LauncherApps la = (LauncherApps) getSystemService(LAUNCHER_APPS_SERVICE);
+                if (la != null) {
+                    la.startMainActivity(new ComponentName(pkg, cls), Process.myUserHandle(), null, null);
+                    started = true;
+                }
+            } catch (Throwable t) {
+                if (err == null) {
+                    err = t;
                 }
             }
         }
-        closeNow();
+
+        if (!started) {
+            launching = false;
+            String msg = err != null ? err.getClass().getSimpleName() : "unknown";
+            Toast.makeText(this, "Cannot open: " + msg, Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        if (input != null) {
+            input.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    if (!isFinishing() && !destroyed) {
+                        finish();
+                        overridePendingTransition(0, 0);
+                    }
+                }
+            }, 500);
+        }
+    }
+
+    private void hideKeyboard() {
+        InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+        if (imm != null && input != null) {
+            imm.hideSoftInputFromWindow(input.getWindowToken(), 0);
+        }
     }
 
     private void closeNow() {
         if (!isFinishing()) {
-            InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
-            if (imm != null && input != null) {
-                imm.hideSoftInputFromWindow(input.getWindowToken(), 0);
-            }
-            finishAndRemoveTask();
+            hideKeyboard();
+            finish();
             overridePendingTransition(0, 0);
         }
     }
@@ -555,7 +623,10 @@ public final class LaunchpadOverlayActivity extends Activity {
     @Override
     protected void onStop() {
         super.onStop();
-        closeNow();
+        if (!isFinishing()) {
+            finish();
+            overridePendingTransition(0, 0);
+        }
     }
 
     @SuppressWarnings("deprecation")

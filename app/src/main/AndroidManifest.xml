@@ -26,7 +26,6 @@
             android:excludeFromRecents="true"
             android:exported="true"
             android:launchMode="singleTask"
-            android:noHistory="true"
             android:taskAffinity=""
             android:windowSoftInputMode="stateAlwaysVisible|adjustResize">
             <intent-filter>
